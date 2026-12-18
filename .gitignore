@@ -1,0 +1,8 @@
+node_modules/
+web/dist/
+.scratch/
+*.tmp
+.DS_Store
+npm-debug.log*
+.attachs/
+data/**
