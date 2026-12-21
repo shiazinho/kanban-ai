@@ -92,7 +92,8 @@ export async function linkProject(input: unknown): Promise<Project> {
   // 4. Register + watch.
   const prior = findProjectByPath(abs);
   const project: Project = {
-    id: projectId(abs),
+    // Same folder typed with another case on Windows keeps its original id.
+    id: prior?.id ?? projectId(abs),
     name: displayName(abs),
     path: abs,
     linkedAt: prior?.linkedAt ?? new Date().toISOString(),

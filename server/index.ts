@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import type { Server } from 'node:http';
@@ -6,7 +7,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { linkProject, unlinkProject, LinkError, resolveProjectPath } from './linker.js';
 import { WEB_DIST } from './paths.js';
-import { readRegistry, getProject } from './registry.js';
+import { getProject, pathKey, readRegistry } from './registry.js';
+import { localOnly } from './security.js';
 import {
   ensureStarted,
   statePath,
@@ -45,8 +47,9 @@ function sendEvent(res: Response, event: StateEvent): void {
 // App
 // ---------------------------------------------------------------------------
 
-export function createApp(): express.Express {
+export function createApp(host: string = HOST): express.Express {
   const app = express();
+  app.use(localOnly(host));
   app.use(express.json({ limit: '64kb' }));
 
   app.get(
@@ -116,11 +119,12 @@ export function createApp(): express.Express {
       });
       res.write(': connected\n\n');
 
+      // Subscribe and register the cleanup before awaiting: an event published
+      // meanwhile is not lost, and a client that leaves early leaks nothing.
       const runtime = ensureStarted(project);
-      await runtime.ready;
-      if (runtime.snapshot) sendEvent(res, runtime.snapshot);
-
+      let sent = false;
       const unsubscribe = subscribe(project.id, (event) => {
+        sent = true;
         if (!res.writableEnded) sendEvent(res, event);
       });
       const heartbeat = setInterval(() => {
@@ -138,9 +142,12 @@ export function createApp(): express.Express {
         clearInterval(heartbeat);
         unsubscribe();
         set.delete(res);
-        if (set.size === 0) streams.delete(project.id);
+        if (set.size === 0 && streams.get(project.id) === set) streams.delete(project.id);
         res.end();
       });
+
+      await runtime.ready;
+      if (!sent && !res.writableEnded && runtime.snapshot) sendEvent(res, runtime.snapshot);
     }),
   );
 
@@ -166,7 +173,7 @@ export function createApp(): express.Express {
     wrap(async (req, res) => {
       const root = await resolveProjectPath((req.body as { root?: unknown })?.root);
       const entries = await fsp.readdir(root, { withFileTypes: true });
-      const registered = new Set(readRegistry().projects.map((p) => p.path));
+      const registered = new Set(readRegistry().projects.map((p) => pathKey(p.path)));
 
       const candidates = entries
         .filter(
@@ -183,7 +190,7 @@ export function createApp(): express.Express {
             looksLikeProject: signals.length > 0,
             signals,
             hasKanban: has('.kanban'),
-            registered: registered.has(dir),
+            registered: registered.has(pathKey(dir)),
           };
         })
         .sort(
@@ -222,12 +229,12 @@ export async function start(port: number = PORT): Promise<Server> {
   const registered = readRegistry().projects;
   await Promise.all(registered.map((project) => ensureStarted(project).ready));
 
-  const server = createApp().listen(port, HOST, () => {
-    console.log(`[kanban] server on http://${HOST}:${port} (${registered.length} project(s) linked)`);
-    if (!fs.existsSync(WEB_DIST)) {
-      console.log('[kanban] no web build yet — run `npm run dev` and open http://localhost:5173');
-    }
-  });
+  const server = createApp().listen(port, HOST);
+  await once(server, 'listening'); // rejects on 'error', e.g. port already in use
+  console.log(`[kanban] server on http://${HOST}:${port} (${registered.length} project(s) linked)`);
+  if (!fs.existsSync(WEB_DIST)) {
+    console.log('[kanban] no web build yet — run `npm run dev` and open http://localhost:5173');
+  }
   return server;
 }
 
@@ -235,7 +242,17 @@ const entry = process.argv[1];
 const isDirectRun = entry !== undefined && pathToFileURL(path.resolve(entry)).href === import.meta.url;
 
 if (isDirectRun) {
-  await start();
+  try {
+    await start();
+  } catch (err) {
+    const { code, message } = err as NodeJS.ErrnoException;
+    console.error(
+      code === 'EADDRINUSE'
+        ? `[kanban] port ${PORT} is already in use — stop the other process or set PORT`
+        : `[kanban] could not start: ${message}`,
+    );
+    process.exit(1);
+  }
 
   // Ensure SSE streams and watchers do not outlive the process on Ctrl-C.
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {

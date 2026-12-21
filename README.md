@@ -95,7 +95,12 @@ tests/                node:test suites (unit + end-to-end over real HTTP/SSE)
 - **Path safety**: link/discover only accept paths that exist and are
   directories; the app only ever reads `.kanban/state.json` of registered
   projects — no arbitrary file serving. The API binds `127.0.0.1` by default
-  (`HOST`/`PORT` override it), since there is no auth.
+  (`HOST`/`PORT` override it), since there is no auth. Requests whose `Host` is not
+  a loopback name, or whose `Origin` is another site, get a 403: this stops a web
+  page from reaching the API through DNS rebinding.
+- **Registry recovery**: an unreadable `projects.json` is copied to
+  `projects.json.corrupt-<timestamp>` before the next write replaces it.
+  `KANBAN_DATA_DIR` points the app at another registry folder.
 - **SSE** pushes the current snapshot on connect, then one event per change, with
   a 25s heartbeat comment so proxies don't idle the stream out.
 - **Extra files beyond the requested layout**: `server/registry.ts`,

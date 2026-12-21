@@ -24,6 +24,9 @@ export const ROOT = findRoot(HERE);
 export const TEMPLATES_DIR = path.join(ROOT, 'templates');
 export const SCHEMA_FILE = path.join(TEMPLATES_DIR, 'kanban.schema.json');
 export const KANBAN_MD_FILE = path.join(TEMPLATES_DIR, 'KANBAN.md');
-export const DATA_DIR = path.join(ROOT, 'data');
+/** `KANBAN_DATA_DIR` keeps a separate registry (used by the tests). */
+export const DATA_DIR = process.env.KANBAN_DATA_DIR
+  ? path.resolve(process.env.KANBAN_DATA_DIR)
+  : path.join(ROOT, 'data');
 export const REGISTRY_FILE = path.join(DATA_DIR, 'projects.json');
 export const WEB_DIST = path.join(ROOT, 'web', 'dist');

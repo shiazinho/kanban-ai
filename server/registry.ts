@@ -18,20 +18,57 @@ export function projectId(absPath: string): string {
   return crypto.createHash('sha1').update(absPath).digest('hex').slice(0, 12);
 }
 
+/** Windows paths are case-insensitive: `C:\\Repo` and `c:\\repo` are one folder. */
+export function pathKey(absPath: string): string {
+  return process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+}
+
+/** Returns null when the content is not a registry at all. */
+function parseRegistry(raw: string): Registry | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const projects = (parsed as { projects?: unknown } | null)?.projects;
+  if (!Array.isArray(projects)) return null;
+  return {
+    projects: projects.filter((p): p is Project => {
+      const c = p as Partial<Project> | null;
+      return typeof c?.id === 'string' && typeof c.path === 'string';
+    }),
+  };
+}
+
 export function readRegistry(): Registry {
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf8'));
-    const projects = (parsed as { projects?: unknown }).projects;
-    if (!Array.isArray(projects)) return { projects: [] };
-    return {
-      projects: projects.filter((p): p is Project => {
-        const c = p as Partial<Project>;
-        return typeof c?.id === 'string' && typeof c.path === 'string';
-      }),
-    };
+    return parseRegistry(fs.readFileSync(REGISTRY_FILE, 'utf8')) ?? { projects: [] };
   } catch {
     return { projects: [] };
   }
+}
+
+/**
+ * Read before a write. An unreadable registry looks empty to the app, so saving
+ * over it would drop every linked project: keep a copy of the damaged file. A
+ * read error other than "no file yet" aborts the write instead.
+ */
+async function readForUpdate(): Promise<Registry> {
+  let raw: string;
+  try {
+    raw = await fsp.readFile(REGISTRY_FILE, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { projects: [] };
+    throw err;
+  }
+  const registry = parseRegistry(raw);
+  if (registry) return registry;
+
+  const backup = `${REGISTRY_FILE}.corrupt-${Date.now()}`;
+  await fsp.copyFile(REGISTRY_FILE, backup);
+  console.warn(`[kanban] unreadable registry, copy kept at ${backup}`);
+  return { projects: [] };
 }
 
 // Registry mutations are serialized: concurrent link requests must not clobber
@@ -55,13 +92,14 @@ export function getProject(id: string): Project | null {
 }
 
 export function findProjectByPath(absPath: string): Project | null {
-  return readRegistry().projects.find((p) => p.path === absPath) ?? null;
+  const key = pathKey(absPath);
+  return readRegistry().projects.find((p) => pathKey(p.path) === key) ?? null;
 }
 
 /** Upsert by path; keeps the original `linkedAt` on re-link. */
 export function upsertProject(project: Project): Promise<Project> {
   return serial(async () => {
-    const reg = readRegistry();
+    const reg = await readForUpdate();
     const idx = reg.projects.findIndex((p) => p.id === project.id);
     const saved: Project =
       idx === -1
@@ -76,7 +114,7 @@ export function upsertProject(project: Project): Promise<Project> {
 
 export function removeProject(id: string): Promise<Project | null> {
   return serial(async () => {
-    const reg = readRegistry();
+    const reg = await readForUpdate();
     const idx = reg.projects.findIndex((p) => p.id === id);
     if (idx === -1) return null;
     const [removed] = reg.projects.splice(idx, 1);
