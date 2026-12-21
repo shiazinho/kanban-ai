@@ -6,6 +6,8 @@ import { formatAgo, formatClock } from './format';
 
 type DialogMode = 'link' | 'discover' | null;
 
+const RECONNECT_MS = 3_000;
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -13,6 +15,8 @@ export default function App() {
   const [lastGood, setLastGood] = useState<KanbanState | null>(null);
   const [dialog, setDialog] = useState<DialogMode>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [live, setLive] = useState(true);
   const [now, setNow] = useState(() => Date.now());
 
   const refresh = useCallback(async () => {
@@ -22,9 +26,9 @@ export default function App() {
       setSelectedId((current) =>
         current && next.some((project) => project.id === current) ? current : (next[0]?.id ?? null),
       );
-      setNotice(null);
-    } catch (err) {
-      setNotice((err as Error).message);
+      setOffline(false);
+    } catch {
+      setOffline(true);
     }
   }, []);
 
@@ -45,16 +49,37 @@ export default function App() {
   useEffect(() => {
     setSnapshot(null);
     setLastGood(null);
+    setLive(true);
     if (!selectedId) return;
 
-    const source = new EventSource(`/api/projects/${selectedId}/events`);
-    source.onmessage = (event: MessageEvent<string>) => {
-      const next = JSON.parse(event.data) as StateEvent;
-      setSnapshot(next);
-      setNow(Date.now());
-      if (next.ok && next.state) setLastGood(next.state);
+    let source: EventSource;
+    let retry: number | undefined;
+
+    const connect = (): void => {
+      source = new EventSource(`/api/projects/${selectedId}/events`);
+      source.onopen = () => setLive(true);
+      source.onmessage = (event: MessageEvent<string>) => {
+        const next = JSON.parse(event.data) as StateEvent;
+        setSnapshot(next);
+        setNow(Date.now());
+        if (next.ok && next.state) setLastGood(next.state);
+      };
+      source.onerror = () => {
+        setLive(false);
+        // The browser retries dropped connections by itself, but gives up for
+        // good on an HTTP error (e.g. the dev proxy while the API restarts).
+        if (source.readyState === EventSource.CLOSED) {
+          window.clearTimeout(retry);
+          retry = window.setTimeout(connect, RECONNECT_MS);
+        }
+      };
     };
-    return () => source.close();
+
+    connect();
+    return () => {
+      window.clearTimeout(retry);
+      source.close();
+    };
   }, [selectedId]);
 
   const selected = useMemo(
@@ -69,6 +94,7 @@ export default function App() {
 
   const unlink = async (project: Project) => {
     if (!window.confirm(`Unlink "${project.name}"? Project files are left untouched.`)) return;
+    setNotice(null);
     try {
       await api.unlink(project.id);
       await refresh();
@@ -94,6 +120,11 @@ export default function App() {
           </button>
         </div>
 
+        {offline && (
+          <p className="form-error sidebar-notice" role="status">
+            Cannot reach the kanban server. Retrying…
+          </p>
+        )}
         {notice && <p className="form-error sidebar-notice">{notice}</p>}
 
         <ul className="projects">
@@ -161,13 +192,20 @@ export default function App() {
               </div>
             </header>
 
+            {!live && (
+              <div className="banner banner-info" role="status">
+                <strong>Live updates paused</strong>
+                <p className="subtle">Reconnecting… the board below may be out of date.</p>
+              </div>
+            )}
+
             {invalid && (
               <div className="banner banner-error" role="alert">
                 <strong>Invalid state file</strong>
                 <span className="mono banner-path">{invalid.path}</span>
                 <ul>
-                  {(invalid.errors ?? [invalid.error ?? 'validation failed']).map((message) => (
-                    <li key={message}>{message}</li>
+                  {(invalid.errors ?? [invalid.error ?? 'validation failed']).map((message, index) => (
+                    <li key={index}>{message}</li>
                   ))}
                 </ul>
                 <p className="subtle">
